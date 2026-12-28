@@ -6,6 +6,27 @@ All notable changes to this project are documented here. The format is based on
 
 ## [Unreleased]
 
+## [0.24.2] - 2026-12-28
+
+**Retrying a lock wait is now limited by time, not only by attempts.**
+
+### Changed
+
+- **`RetryingDbSession` stops retrying a lock-wait timeout 30 s after the first attempt began**, and
+  rethrows the original error. It used to make all ten attempts, each after the server's own wait (50 s
+  by default on MySQL and MariaDB), so a row that stayed locked could hold one caller for over eight
+  minutes. Deadlocks and serialization failures keep all their attempts. The limit is the new last
+  constructor parameter, `?float $maxLockWaitSeconds = 30.0`; pass `null` for none. It applies only to
+  the default classification: with a `$retryable` of your own, nothing changes.
+
+### Added
+
+- **`$retryable` also receives the attempt number and the seconds elapsed since the first attempt
+  began**: `(\Throwable $e, int $attempt, float $elapsedSeconds): bool`. A closure that declares only
+  the error keeps working. Two shapes need a look: a closure whose *optional* second parameter meant
+  something else now receives the attempt number there, and a built-in function passed as
+  `some_function(...)` rejects the extra arguments.
+
 ## [0.24.1] - 2026-10-28
 
 **`upsertAll()` now stamps `#[CreatedAt]` on a record whose key the caller minted.**
@@ -1595,7 +1616,8 @@ Initial public release.
 - **Application-minted binary primary keys** (`BINARY(16)` / `BYTEA` UUIDs), bound correctly on
   both engines.
 
-[Unreleased]: https://github.com/Nandan108/attrecord/compare/v0.24.1...HEAD
+[Unreleased]: https://github.com/Nandan108/attrecord/compare/v0.24.2...HEAD
+[0.24.2]: https://github.com/Nandan108/attrecord/compare/v0.24.1...v0.24.2
 [0.24.1]: https://github.com/Nandan108/attrecord/compare/v0.24.0...v0.24.1
 [0.24.0]: https://github.com/Nandan108/attrecord/compare/v0.23.1...v0.24.0
 [0.23.1]: https://github.com/Nandan108/attrecord/compare/v0.23.0...v0.23.1

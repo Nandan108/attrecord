@@ -29,6 +29,13 @@ use Nandan108\Attrecord\DbSession;
  * Which errors count as retryable comes from `$retryable` if given, else from the wrapped
  * session's {@see DbSession::isRetryableTransactionError()}.
  *
+ * **A lock wait is bounded by time as well as by attempts.** A deadlock fails at once, so ten
+ * attempts cost milliseconds; a lock-wait timeout has first waited out the server's own limit (50 s
+ * by default on MySQL and MariaDB), so ten attempts at a row that stays locked would hold the caller
+ * for minutes. The default classification stops retrying lock waits after `$maxLockWaitSeconds`. A
+ * `$retryable` of your own decides alone, and is given the attempt number and the elapsed time to
+ * decide with.
+ *
  * Not `final`: a consumer whose session is a richer {@see DbSession} subtype can subclass this to
  * implement the extra interface methods (delegating to its own typed inner reference) while
  * inheriting the retry loop verbatim. Inject a domain-specific retry policy through the
@@ -38,15 +45,20 @@ use Nandan108\Attrecord\DbSession;
  */
 class RetryingDbSession implements DbSession
 {
-    /** @var (\Closure(\Throwable): bool)|null */
+    /** @var (\Closure(\Throwable, int, float): bool)|null */
     private readonly ?\Closure $retryable;
 
     /**
-     * @param DbSession                         $inner       the session to wrap
-     * @param int                               $maxAttempts total attempts, including the first (>= 1)
-     * @param int                               $baseDelayUs base backoff in microseconds (doubled per attempt)
-     * @param int                               $maxDelayUs  per-attempt backoff cap in microseconds
-     * @param (\Closure(\Throwable): bool)|null $retryable   overrides the wrapped session's classification
+     * @param DbSession                                     $inner              the session to wrap
+     * @param int                                           $maxAttempts        total attempts, including the first (>= 1)
+     * @param int                                           $baseDelayUs        base backoff in microseconds (doubled per attempt)
+     * @param int                                           $maxDelayUs         per-attempt backoff cap in microseconds
+     * @param (\Closure(\Throwable, int, float): bool)|null $retryable          overrides the wrapped session's classification; receives
+     *                                                                          the error, the number of the attempt that just failed
+     *                                                                          (from 1), and the seconds elapsed since the first began
+     * @param float|null                                    $maxLockWaitSeconds without `$retryable`: once this long has passed since the
+     *                                                                          first attempt began, a lock-wait timeout is rethrown
+     *                                                                          rather than retried. Null for no time limit
      */
     public function __construct(
         private readonly DbSession $inner,
@@ -54,6 +66,7 @@ class RetryingDbSession implements DbSession
         private readonly int $baseDelayUs = 5_000,
         private readonly int $maxDelayUs = 100_000,
         ?\Closure $retryable = null,
+        private readonly ?float $maxLockWaitSeconds = 30.0,
     ) {
         $this->retryable = $retryable;
     }
@@ -73,11 +86,14 @@ class RetryingDbSession implements DbSession
             return $this->inner->transactional($operation);
         }
 
+        // Monotonic: a wall-clock adjustment mid-wait must neither end the retries nor extend them.
+        $startedAt = \hrtime(true);
+
         for ($attempt = 1;; ++$attempt) {
             try {
                 return $this->inner->transactional($operation);
             } catch (\Throwable $e) {
-                if ($attempt >= $this->maxAttempts || !$this->isRetryable($e)) {
+                if ($attempt >= $this->maxAttempts || !$this->isRetryable($e, $attempt, (float) (\hrtime(true) - $startedAt) / 1e9)) {
                     throw $e;
                 }
                 $this->backoff($attempt);
@@ -85,11 +101,35 @@ class RetryingDbSession implements DbSession
         }
     }
 
-    private function isRetryable(\Throwable $throwable): bool
+    private function isRetryable(\Throwable $throwable, int $attempt, float $elapsedSeconds): bool
     {
-        return null !== $this->retryable
-            ? ($this->retryable)($throwable)
-            : $this->inner->isRetryableTransactionError($throwable);
+        if (null !== $this->retryable) {
+            return ($this->retryable)($throwable, $attempt, $elapsedSeconds);
+        }
+
+        return $this->inner->isRetryableTransactionError($throwable)
+            && (null === $this->maxLockWaitSeconds
+                || $elapsedSeconds < $this->maxLockWaitSeconds
+                || !self::isLockWaitTimeout($throwable));
+    }
+
+    /**
+     * Whether the error reports a wait that ran out, as opposed to a conflict detected at once.
+     *
+     * The whole chain is searched because sessions differ in what they wrap the driver's error in.
+     * MySQL and MariaDB report 1205; SQLite reports a busy database once its `busy_timeout` is spent.
+     */
+    private static function isLockWaitTimeout(\Throwable $throwable): bool
+    {
+        for ($e = $throwable; null !== $e; $e = $e->getPrevious()) {
+            if (1205 === $e->getCode()
+                || \str_contains($e->getMessage(), 'Lock wait timeout exceeded')
+                || \str_contains($e->getMessage(), 'database is locked')) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /** Exponential backoff (capped) with up-to-50% jitter. */

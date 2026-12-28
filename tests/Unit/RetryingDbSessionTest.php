@@ -15,7 +15,7 @@ use PHPUnit\Framework\TestCase;
  */
 final class RetryingDbSessionTest extends TestCase
 {
-    /** @param (\Closure(\Throwable): bool)|null $retryable */
+    /** @param (\Closure(\Throwable, int, float): bool)|null $retryable */
     private function wrap(FlakyDbSession $inner, int $maxAttempts = 5, ?\Closure $retryable = null): RetryingDbSession
     {
         // baseDelayUs = 1 keeps the backoff negligible for the test.
@@ -81,6 +81,76 @@ final class RetryingDbSessionTest extends TestCase
         $this->assertSame(2, $inner->attempts);
     }
 
+    public function testTheOverrideReceivesTheAttemptAndTheElapsedTime(): void
+    {
+        $inner = new FlakyDbSession(failTimes: 100);
+        $seen = [];
+        $session = new RetryingDbSession(
+            $inner,
+            maxAttempts: 10,
+            baseDelayUs: 2_000,
+            maxDelayUs: 2_000,
+            retryable: static function (\Throwable $e, int $attempt, float $elapsed) use (&$seen): bool {
+                $seen[$attempt] = $elapsed;
+
+                return $attempt < 3;
+            },
+        );
+
+        try {
+            $session->transactional(static fn (): string => 'never');
+            self::fail('the refused error should surface');
+        } catch (\RuntimeException $e) {
+            self::assertSame($inner->lastThrown, $e, 'the original exception, not a wrapper');
+        }
+
+        self::assertSame([1, 2, 3], array_keys($seen));
+        self::assertSame(3, $inner->attempts);
+        // Counted from the first attempt, so the two 2 ms pauses add up instead of restarting.
+        self::assertGreaterThanOrEqual(0.004, $seen[3]);
+    }
+
+    /** @return iterable<string, array{string, int}> */
+    public static function lockWaitErrors(): iterable
+    {
+        yield 'MySQL lock wait' => ['RETRYABLE Lock wait timeout exceeded; try restarting transaction', 1];
+        yield 'SQLite busy' => ['RETRYABLE database is locked', 1];
+        yield 'deadlock, which never waits' => ['RETRYABLE Deadlock found when trying to get lock', 4];
+    }
+
+    /** @dataProvider lockWaitErrors */
+    public function testOnlyALockWaitStopsAtTheTimeLimit(string $message, int $expectedAttempts): void
+    {
+        $inner = new FlakyDbSession(failTimes: 100, message: $message);
+        $session = new RetryingDbSession($inner, maxAttempts: 4, baseDelayUs: 1, maxLockWaitSeconds: 0.0);
+
+        try {
+            $session->transactional(static fn (): string => 'never');
+            self::fail('the error should surface');
+        } catch (\RuntimeException $e) {
+            self::assertSame($inner->lastThrown, $e);
+        }
+        self::assertSame($expectedAttempts, $inner->attempts);
+    }
+
+    public function testALockWaitIsRetriedWithinTheLimitAndWithoutOne(): void
+    {
+        foreach ([30.0, null] as $limit) {
+            $inner = new FlakyDbSession(failTimes: 2, message: 'RETRYABLE Lock wait timeout exceeded');
+            $session = new RetryingDbSession($inner, baseDelayUs: 1, maxLockWaitSeconds: $limit);
+            $session->transactional(static fn (): string => 'RESULT');
+            self::assertSame(3, $inner->attempts);
+        }
+    }
+
+    public function testTheOverrideAloneDecidesAboutALockWait(): void
+    {
+        $inner = new FlakyDbSession(failTimes: 2, message: 'RETRYABLE Lock wait timeout exceeded');
+        $session = new RetryingDbSession($inner, baseDelayUs: 1, retryable: static fn (): bool => true, maxLockWaitSeconds: 0.0);
+        $session->transactional(static fn (): string => 'RESULT');
+        self::assertSame(3, $inner->attempts);
+    }
+
     public function testDelegatesNonTransactionalMethods(): void
     {
         $inner = new FlakyDbSession(failTimes: 0);
@@ -99,10 +169,12 @@ final class FlakyDbSession implements DbSession
     public int $attempts = 0;
     public int $execCalls = 0;
     public bool $inTx = false;
+    public ?\RuntimeException $lastThrown = null;
 
     public function __construct(
         private readonly int $failTimes,
         private readonly bool $retryable = true,
+        private readonly ?string $message = null,
     ) {
     }
 
@@ -110,7 +182,7 @@ final class FlakyDbSession implements DbSession
     {
         ++$this->attempts;
         if ($this->attempts <= $this->failTimes) {
-            throw new \RuntimeException($this->retryable ? 'RETRYABLE conflict' : 'FATAL error');
+            throw $this->lastThrown = new \RuntimeException($this->message ?? ($this->retryable ? 'RETRYABLE conflict' : 'FATAL error'));
         }
 
         return $operation();

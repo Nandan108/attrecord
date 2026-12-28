@@ -1067,7 +1067,8 @@ public function __construct(
     private readonly int $maxAttempts = 10,   // total attempts including the first (>= 1)
     private readonly int $baseDelayUs = 5_000, // base backoff µs, doubled per attempt
     private readonly int $maxDelayUs = 100_000, // per-attempt backoff cap µs
-    ?\Closure $retryable = null,               // (\Closure(\Throwable): bool)|null — overrides classification
+    ?\Closure $retryable = null,               // (\Closure(\Throwable, int $attempt, float $elapsedSeconds): bool)|null — overrides classification
+    private readonly ?float $maxLockWaitSeconds = 30.0, // default classification only; null = no time limit
 )
 ```
 Semantics:
@@ -1075,7 +1076,12 @@ Semantics:
   call runs inline (no retry loop) — nested `transactional()` calls join the outer one.
 - **Which errors retry:** `$retryable` if given, else `$inner->isRetryableTransactionError()`. (A
   consumer with strict lock-order discipline can pass a predicate that returns `false` for
-  deadlocks to surface them instead.)
+  deadlocks to surface them instead.) It also receives the number of the attempt that failed (from 1)
+  and the seconds since the first began (`hrtime()`); a closure may declare fewer parameters.
+- **Lock-wait limit:** without `$retryable`, a lock-wait timeout (MySQL/MariaDB `1205`, SQLite
+  "database is locked") is rethrown once `$maxLockWaitSeconds` have passed since the first attempt
+  began. Checked between attempts, so one wait may exceed it. Deadlocks and serialization failures are
+  bounded by `$maxAttempts` alone. With `$retryable`, the limit does not apply: the closure decides.
 - **Backoff:** `min($maxDelayUs, $baseDelayUs * 2**(attempt-1))` plus up-to-50% jitter, via
   `usleep()`.
 - **Idempotency contract:** the closure passed to `transactional()` is **re-run on every attempt**.

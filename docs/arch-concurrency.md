@@ -116,7 +116,8 @@ final class RetryingDbSession implements DbSession {
         private int $maxAttempts = 10,
         private int $baseDelayUs = 5_000,     // 5 ms
         private int $maxDelayUs = 100_000,    // 100 ms cap per attempt
-        private ?\Closure $retryable = null,  // (\Throwable): bool — defaults to $inner->isRetryableTransactionError(...)
+        private ?\Closure $retryable = null,  // (\Throwable, int, float): bool — defaults to $inner->isRetryableTransactionError(...)
+        private ?float $maxLockWaitSeconds = 30.0, // see "Bounding lock waits" below
     ) {}
 
     public function transactional(\Closure $op): mixed {
@@ -124,13 +125,15 @@ final class RetryingDbSession implements DbSession {
         if ($this->inner->inTransaction()) {
             return $this->inner->transactional($op);
         }
+        $startedAt = hrtime(true);
         for ($attempt = 1; ; ++$attempt) {
             try {
                 return $this->inner->transactional($op);
             } catch (\Throwable $e) {
+                $elapsed = (hrtime(true) - $startedAt) / 1e9;
                 $isRetryable = $this->retryable
-                    ? ($this->retryable)($e)
-                    : $this->inner->isRetryableTransactionError($e);
+                    ? ($this->retryable)($e, $attempt, $elapsed)
+                    : $this->inner->isRetryableTransactionError($e) && !$this->lockWaitIsOverLimit($e, $elapsed);
                 if ($attempt >= $this->maxAttempts || !$isRetryable) {
                     throw $e;
                 }
@@ -159,6 +162,16 @@ Why a decorator (vs. baking retry into each session or into `Record::transaction
 Backoff defaults are lifted from InvFlux's tuned values: base 5 ms, ×2 per attempt, capped at
 100 ms/attempt, up-to-50% jitter → worst-case total wait across 9 retries ≈ 555 ms (vs. ~2.5 s
 uncapped).
+
+**Bounding lock waits.** That figure covers the pauses, not the attempts, and for a lock-wait timeout
+the attempt is the expensive part: the server waits `innodb_lock_wait_timeout` (50 s by default) before
+reporting `1205`, so ten attempts at a row that stays locked add up to over eight minutes. The default
+classification therefore stops retrying lock waits 30 s after the first attempt began.
+
+- **Lock waits only, not one limit for every error.** A transaction that does 30 s of real work and
+  then deadlocks has waited for nobody, and one retry is likely to succeed.
+- **A custom predicate gets the facts, not the limit.** It receives the attempt number and the elapsed
+  time and decides alone; a limit applied behind its back would make its `true` mean "perhaps".
 
 ### 4.3 The idempotency contract (must be loud)
 
@@ -273,7 +286,7 @@ belong in the library" test passing in practice.
   request is silently omitted; documented rather than warned.
 - **O-3:** *(deferred — not built)* `RetryingDbSession` exposes **no** per-attempt observability hook;
   its constructor is `(DbSession $inner, int $maxAttempts, int $baseDelayUs, int $maxDelayUs,
-  ?\Closure $retryable)`. An `onRetry` callback can be added later if a consumer needs it.
+  ?\Closure $retryable, ?float $maxLockWaitSeconds)`. An `onRetry` callback can be added later if a consumer needs it.
 
 ## 10. Sequencing (0.2.0) — all shipped
 

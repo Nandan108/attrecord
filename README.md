@@ -1903,7 +1903,8 @@ public function __construct(
     int $maxAttempts = 10,        // total attempts, including the first
     int $baseDelayUs = 5_000,     // base backoff in µs, doubled each attempt
     int $maxDelayUs  = 100_000,   // per-attempt backoff cap in µs
-    ?\Closure $retryable = null,  // (\Throwable): bool — overrides the default classification
+    ?\Closure $retryable = null,  // (\Throwable, int $attempt, float $elapsedSeconds): bool — overrides the default classification
+    ?float $maxLockWaitSeconds = 30.0, // without $retryable: stop retrying lock waits after this long; null = no limit
 )
 ```
 
@@ -1911,6 +1912,21 @@ Which errors count as retryable comes from `$retryable` if you pass one, otherwi
 wrapped session's `isRetryableTransactionError()` (classified per driver; the default **includes
 deadlocks**, which most applications want retried). A consumer with strict lock-order discipline
 that would rather surface a deadlock than retry it can pass an override predicate.
+
+**Lock waits are limited by time as well as by attempts.** A deadlock fails immediately, so retrying
+it ten times is cheap. A lock-wait timeout has already waited as long as the server allows (50 s by
+default on MySQL and MariaDB), so ten attempts at a row that stays locked would hold a request for
+over eight minutes. Once `$maxLockWaitSeconds` have passed since the first attempt began, a lock wait
+is rethrown; deadlocks keep all their attempts. The limit is checked between attempts: it never cuts
+a wait short, so a single wait can exceed it.
+
+A predicate of your own replaces both the classification and this limit. It receives the number of the
+attempt that failed and the seconds elapsed since the first one began; declare only what you use:
+
+```php
+retryable: static fn (\Throwable $e, int $attempt, float $elapsed): bool
+    => $inner->isRetryableTransactionError($e) && $elapsed < 10.0,
+```
 
 > **Idempotency contract.** The closure passed to `transactional()` is **re-run on each attempt**.
 > Any effect inside it that the database does *not* roll back — an HTTP call, a queue publish, a
