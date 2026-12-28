@@ -372,6 +372,24 @@ column/table drops they guard; within a class, creations before drops. Cycles (m
 tables) degrade to: all structural adds first, then all FK additions as a second wave — the
 standard two-pass answer.
 
+**Dependency also decides what a ceiling withholds.** Order alone is not enough: skipping a change
+above the ceiling while running one that relies on it makes the engine refuse the second, which stops
+the run, and does so again on every later run because the plan has not changed. For an unattended
+consumer that is a boot that never converges. So a withheld change withholds its dependents,
+transitively, and the rest of the plan runs. Three choices behind that:
+
+- **Decided before running, not by trying and tolerating the failure.** `replace_foreign_key` drops
+  before it adds, so a failed attempt would cost the constraint; and on PostgreSQL a failed statement
+  aborts any transaction the caller wrapped around the apply.
+- **Matched by aspect, not by column.** A pending `NOT NULL` tightening is no obstacle to an index or a
+  foreign key, and holding those back would leave a table without them for as long as nobody opts in.
+  Only facets that make an engine refuse the dependent statement count.
+- **A new table never waits.** Its code is already deployed and expects it, so a foreign key that has
+  to wait is planned outside the `CREATE`, through the same path that breaks cycles.
+
+Held changes are not a class of their own: the class says what a change needs *permission* for, and a
+held change has it. `Plan::heldBack()` reports them for a given ceiling, and the ledger records them.
+
 ### 5.2 Atomicity is per-statement, not per-plan
 
 PostgreSQL and SQLite have transactional DDL; **MySQL does not** (every DDL implicitly commits).
